@@ -6,27 +6,32 @@ param(
     [int]$Port = 8000
 )
 
-$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Continue"
 Set-Location -Path $PSScriptRoot
 
 if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
-    Write-Error "Python 3.10+ was not found on PATH."
+    Write-Host "ERROR: Python 3.10+ was not found on PATH." -ForegroundColor Red
     exit 1
 }
 
 if (-not (Test-Path "data/orders.json") -or -not (Test-Path "data/policy.json")) {
-    Write-Error "Store data is missing. Run: python data/generate.py --me <your-email>"
+    Write-Host "ERROR: Store data is missing. Run: python data/generate.py --me <your-email>" -ForegroundColor Red
     exit 1
 }
 
 function Get-OllamaModels {
     try {
-        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 -UseBasicParsing
+        $resp = Invoke-WebRequest -Uri "http://127.0.0.1:11434/api/tags" -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
         if ($resp.StatusCode -eq 200) {
             return @((($resp.Content | ConvertFrom-Json).models | ForEach-Object { $_.name }))
         }
     } catch {}
     return $null
+}
+
+function Test-DockerReady {
+    cmd /c "docker info >nul 2>&1"
+    return ($LASTEXITCODE -eq 0)
 }
 
 if ($Offline) {
@@ -44,21 +49,18 @@ if ($Offline) {
     if ($null -eq $installed) {
         Write-Host "Ollama not reachable at 127.0.0.1:11434. Attempting to start Docker container 'hopfield-ollama'..." -ForegroundColor Cyan
         $dockerExe = "$env:LOCALAPPDATA\Programs\DockerDesktop\Docker Desktop.exe"
-        $dockerReady = $false
-        & docker info *> $null
-        if ($LASTEXITCODE -eq 0) {
-            $dockerReady = $true
-        } elseif (Test-Path $dockerExe) {
+        $dockerReady = Test-DockerReady
+
+        if (-not $dockerReady -and (Test-Path $dockerExe)) {
             Start-Process $dockerExe | Out-Null
             for ($i = 0; $i -lt 25; $i++) {
-                & docker info *> $null
-                if ($LASTEXITCODE -eq 0) { $dockerReady = $true; break }
+                if (Test-DockerReady) { $dockerReady = $true; break }
                 Start-Sleep -Seconds 2
             }
         }
 
         if ($dockerReady) {
-            & docker start hopfield-ollama *> $null
+            cmd /c "docker start hopfield-ollama >nul 2>&1"
         }
 
         for ($i = 0; $i -lt 30; $i++) {
@@ -69,7 +71,7 @@ if ($Offline) {
     }
 
     if ($null -eq $installed) {
-        Write-Error "Could not reach Ollama at http://127.0.0.1:11434 after starting 'hopfield-ollama' (60s timeout). Start Ollama or pass -Offline."
+        Write-Host "ERROR: Could not reach Ollama at http://127.0.0.1:11434 after starting 'hopfield-ollama' (60s timeout). Start Ollama or pass -Offline." -ForegroundColor Red
         exit 1
     }
 
@@ -82,12 +84,12 @@ if ($Offline) {
     } elseif ($installed -contains "llama3.2:1b") {
         $selectedModel = "llama3.2:1b"
     } else {
-        Write-Error "Neither 'qwen2.5:7b' nor 'llama3.2:1b' is installed in local Ollama. Installed: $($installed -join ', '). Pass -Model <name> or pull a model."
+        Write-Host "ERROR: Neither 'qwen2.5:7b' nor 'llama3.2:1b' is installed in local Ollama. Installed: $($installed -join ', '). Pass -Model <name> or pull a model." -ForegroundColor Red
         exit 1
     }
 
     if ($installed -notcontains $selectedModel) {
-        Write-Error "Requested model '$selectedModel' is not installed in Ollama. Installed: $($installed -join ', ')."
+        Write-Host "ERROR: Requested model '$selectedModel' is not installed in Ollama. Installed: $($installed -join ', ')." -ForegroundColor Red
         exit 1
     }
 
@@ -95,9 +97,14 @@ if ($Offline) {
     $env:LLM_API_KEY = "ollama"
     $env:LLM_MODEL = $selectedModel
 
-    python -c "import llm; r = llm.chat([{'role': 'user', 'content': 'Say ok.'}], timeout=60); assert isinstance(r.get('content'), str) and r['content'].strip()"
-    if ($LASTEXITCODE -ne 0) {
-        Write-Error "Test call through llm.py failed for model '$selectedModel' at $($env:LLM_BASE_URL)."
+    $probeOk = $false
+    for ($attempt = 1; $attempt -le 2; $attempt++) {
+        python -c "import llm; r = llm.chat([{'role': 'user', 'content': 'Say ok.'}], timeout=60); assert isinstance(r.get('content'), str) and r['content'].strip()"
+        if ($LASTEXITCODE -eq 0) { $probeOk = $true; break }
+        Start-Sleep -Seconds 2
+    }
+    if (-not $probeOk) {
+        Write-Host "ERROR: Test call through llm.py failed for model '$selectedModel' at $($env:LLM_BASE_URL)." -ForegroundColor Red
         exit 1
     }
     Write-Host "Model ready: endpoint=$($env:LLM_BASE_URL) | model=$($env:LLM_MODEL) | status=reachable" -ForegroundColor Green
@@ -139,10 +146,6 @@ if ($portBusy) {
 
 Write-Host "Starting Web UI at http://127.0.0.1:$Port (press Ctrl+C to stop)..." -ForegroundColor Green
 $env:PORT = "$Port"
-Start-Job -ScriptBlock {
-    param($p)
-    Start-Sleep -Seconds 1
-    Start-Process "http://127.0.0.1:$p"
-} -ArgumentList $Port | Out-Null
+Start-Process -FilePath "cmd.exe" -ArgumentList "/c timeout /t 2 >nul & start http://127.0.0.1:$Port" -WindowStyle Hidden | Out-Null
 
 python -u app.py
